@@ -3,6 +3,7 @@ package globalcontext
 import (
 	"context"
 	"errors"
+	"sync"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -37,6 +38,14 @@ const (
 	ControllerName        = "global-context"
 	maxRetries            = 10
 	storeFullRequeueDelay = 1 * time.Minute
+	// entryInitBaseDelay and entryInitMaxDelay bound the backoff used when a store
+	// entry cannot be built yet, e.g. because the kubernetesResource it watches is
+	// not served (CRD not established, RBAC not granted, aggregated API down).
+	// Such failures are retried indefinitely instead of being dropped after
+	// maxRetries: nothing else re-enqueues an entry whose spec did not change,
+	// so a dropped key would stay unloaded until the pod restarts (#15828).
+	entryInitBaseDelay = 1 * time.Second
+	entryInitMaxDelay  = 5 * time.Minute
 )
 
 type controller struct {
@@ -56,6 +65,13 @@ type controller struct {
 	apiCallTimeout     time.Duration
 	shouldUpdateStatus bool
 	jp                 jmespath.Interface
+
+	// initFailures counts consecutive entry construction failures per key so
+	// retries back off independently of the workqueue's maxRetries budget.
+	initFailuresMu sync.Mutex
+	initFailures   map[string]int
+	// newEntry builds a store entry; replaced in tests.
+	newEntry func(context.Context, *kyvernov2beta1.GlobalContextEntry) (store.Entry, error)
 }
 
 func NewController(
@@ -86,7 +102,9 @@ func NewController(
 		apiCallTimeout:     apiCallTimeout,
 		shouldUpdateStatus: shouldUpdateStatus,
 		jp:                 jp,
+		initFailures:       map[string]int{},
 	}
+	c.newEntry = c.makeStoreEntry
 
 	if _, err := controllerutils.AddEventHandlersT(gceInformer.Informer(), c.addGTXEntry, c.updateGTXEntry, c.deleteGTXEntry); err != nil {
 		logger.Error(err, "failed to register event handlers")
@@ -111,6 +129,10 @@ func (c *controller) updateGTXEntry(old, obj *kyvernov2beta1.GlobalContextEntry)
 		return
 	}
 	logger.V(4).Info("globalcontextentry updated", "uid", obj.GetUID(), "kind", obj.Kind, "name", obj.GetName())
+	// A spec change deserves a prompt attempt, not the backoff accumulated by the old spec.
+	if key, err := cache.MetaNamespaceKeyFunc(obj); err == nil {
+		c.resetInitFailures(key)
+	}
 	c.enqueueGCTXEntry(obj)
 }
 
@@ -137,6 +159,7 @@ func (c *controller) reconcile(ctx context.Context, logger logr.Logger, key, _, 
 	if err != nil {
 		if apierrors.IsNotFound(err) {
 			// entry was deleted, remove it from the store
+			c.resetInitFailures(key)
 			c.store.Delete(name)
 			return nil
 		}
@@ -151,10 +174,17 @@ func (c *controller) reconcile(ctx context.Context, logger logr.Logger, key, _, 
 	}
 	// either it's a new entry or an existing entry changed
 	// create a new element and set it in the store
-	entry, err := c.makeStoreEntry(ctx, gce)
+	entry, err := c.newEntry(ctx, gce)
 	if err != nil {
-		return err
+		// A shutting-down controller or an invalid spec cannot be fixed by
+		// waiting; let the workqueue handle those as before.
+		if ctx.Err() != nil || errors.Is(err, store.ErrInvalidProjection) {
+			return err
+		}
+		c.requeueInitFailure(logger, key, err)
+		return nil
 	}
+	c.resetInitFailures(key)
 	if err := c.store.Set(name, entry); err != nil {
 		entry.Stop()
 		if errors.Is(err, store.ErrStoreFull) {
@@ -213,6 +243,33 @@ func (c *controller) reportProjectionMetrics(ctx context.Context, observer metri
 func (c *controller) requeueStoreFull(logger logr.Logger, key any) {
 	logger.V(3).Info("global context store is full, requeueing after delay", "key", key)
 	c.queue.AddAfter(key, storeFullRequeueDelay)
+}
+
+// requeueInitFailure schedules another attempt to build the entry for key with
+// exponential backoff capped at entryInitMaxDelay.
+func (c *controller) requeueInitFailure(logger logr.Logger, key string, err error) {
+	c.initFailuresMu.Lock()
+	failures := c.initFailures[key]
+	c.initFailures[key] = failures + 1
+	c.initFailuresMu.Unlock()
+	delay := initFailureDelay(failures)
+	logger.Error(err, "failed to initialize global context entry, retrying", "attempt", failures+1, "delay", delay.String())
+	c.queue.AddAfter(key, delay)
+}
+
+func (c *controller) resetInitFailures(key string) {
+	c.initFailuresMu.Lock()
+	delete(c.initFailures, key)
+	c.initFailuresMu.Unlock()
+}
+
+// initFailureDelay returns entryInitBaseDelay * 2^failures, capped at entryInitMaxDelay.
+func initFailureDelay(failures int) time.Duration {
+	delay := entryInitBaseDelay
+	for i := 0; i < failures && delay < entryInitMaxDelay; i++ {
+		delay *= 2
+	}
+	return min(delay, entryInitMaxDelay)
 }
 
 func (c *controller) getEntry(name string) (*kyvernov2beta1.GlobalContextEntry, error) {

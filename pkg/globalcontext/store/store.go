@@ -7,6 +7,11 @@ import (
 
 var ErrStoreFull = errors.New("global context store is full")
 
+// ErrInvalidProjection marks an entry construction failure caused by the
+// GlobalContextEntry spec itself (a projection that does not compile). Such a
+// failure cannot heal by retrying; only a spec change can fix it.
+var ErrInvalidProjection = errors.New("invalid global context projection")
+
 type Store interface {
 	CheckCapacity(key string) error
 	Set(key string, val Entry) error
